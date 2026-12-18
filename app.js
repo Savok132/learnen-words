@@ -1,7 +1,12 @@
 const BOT = "learnen_for_family_bot";
-const CACHE_BUST = "20261212";
+const CACHE_BUST = "20261218";
+const GIST_MARKER = "english_learning_bot_dict.json";
+const GIST_QUEUE_FILE = "web_queue.json";
+const GIST_STATE_FILE = "bot_state.json";
+
 const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) {
+const inTelegram = !!(tg && tg.initData && tg.initData.length > 0);
+if (inTelegram) {
   tg.ready();
   tg.expand();
 }
@@ -17,19 +22,19 @@ const state = {
   translateCache: {},
   wordTap: true,
   activeWordEl: null,
+  syncBusy: false,
+  syncMsg: "",
+  dictQuiz: null,
+  showSyncSetup: false,
   // NMT variant view
-  view: null, // { source: 'osvita'|'bot', v: number, mode: 'study'|'test', blockFilter: 0, showAnswers: true, curIdx: 0, answers: {}, revealed: {}, expOpen: {}, finished: false, secsLeft: 3600, timerPaused: false, timerHidden: false }
+  view: null,
   timerHandle: null,
   // Vocab / Bot subviews
   vocabTopicId: null,
   vocabQuiz: null,
   grammarTopicId: null,
-  grammarMode: "theory", // 'theory'|'quiz'|'review'
+  grammarMode: "theory",
   grammarQuiz: null,
-  verbMode: "list",
-  verbQuiz: null,
-  wordMode: "list",
-  wordQuiz: null,
   search: "",
   levelFilter: "ALL",
 };
@@ -50,8 +55,267 @@ function saveProgress(key, obj) {
   } catch {}
 }
 
+/* ==================== LOCAL DICT & GITHUB GIST SYNC ==================== */
+
+function getSyncCfg() {
+  try {
+    return Object.assign({ user: "", uid: "", token: "", gistId: "" }, JSON.parse(localStorage.getItem("bot_sync_v1") || "{}"));
+  } catch {
+    return { user: "", uid: "", token: "", gistId: "" };
+  }
+}
+function saveSyncCfg(cfg) {
+  try { localStorage.setItem("bot_sync_v1", JSON.stringify(cfg)); } catch {}
+}
+
+function bootstrapSyncIdentity() {
+  let cfg = getSyncCfg();
+  let changed = false;
+  if (location.hash.startsWith("#sync=")) {
+    try {
+      const b64 = location.hash.slice(6).replace(/-/g, "+").replace(/_/g, "/");
+      const raw = decodeURIComponent(escape(atob(b64)));
+      const parsed = JSON.parse(raw);
+      if (parsed.t) { cfg.token = parsed.t; changed = true; }
+      if (parsed.g) { cfg.gistId = parsed.g; changed = true; }
+      if (parsed.u) { cfg.user = parsed.u; changed = true; }
+      if (parsed.uid) { cfg.uid = String(parsed.uid); changed = true; }
+      history.replaceState(null, "", location.pathname + location.search);
+    } catch {}
+  }
+  const uParam = params.get("u");
+  if (uParam && /^\d+$/.test(uParam)) {
+    if (cfg.uid !== uParam) { cfg.uid = uParam; changed = true; }
+    if (!cfg.user) { cfg.user = uParam; changed = true; }
+  }
+  if (inTelegram && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
+    const tgUid = String(tg.initDataUnsafe.user.id);
+    if (cfg.uid !== tgUid) { cfg.uid = tgUid; changed = true; }
+    if (!cfg.user) { cfg.user = tg.initDataUnsafe.user.username || tgUid; changed = true; }
+  }
+  if (changed) saveSyncCfg(cfg);
+}
+
+function getLocalDict() {
+  try {
+    return Object.assign({ pending: [], deleted: [], botWords: [], acked: [] }, JSON.parse(localStorage.getItem("bot_dict_v1") || "{}"));
+  } catch {
+    return { pending: [], deleted: [], botWords: [], acked: [] };
+  }
+}
+function saveLocalDict(d) {
+  try { localStorage.setItem("bot_dict_v1", JSON.stringify(d)); } catch {}
+}
+
+function effectiveSyncUser() {
+  const cfg = getSyncCfg();
+  return (cfg.uid || cfg.user || "").trim();
+}
+
+function allDictWords() {
+  const d = getLocalDict();
+  const ackSet = new Set(d.acked || []);
+  const delSet = new Set((d.deleted || []).map(x => String(x.en || "").toLowerCase()));
+  const byKey = new Map();
+  for (const item of d.pending || []) {
+    const k = String(item.en || "").toLowerCase();
+    if (!k || delSet.has(k)) continue;
+    byKey.set(k, { en: item.en, ru: item.ru, synced: ackSet.has(item.id), id: item.id });
+  }
+  for (const pair of d.botWords || []) {
+    const en = pair[0], ru = pair[1];
+    const k = String(en || "").toLowerCase();
+    if (!k || delSet.has(k)) continue;
+    byKey.set(k, { en, ru, synced: true });
+  }
+  return Array.from(byKey.values());
+}
+
+function isWordInDict(en) {
+  const k = String(en || "").toLowerCase();
+  return allDictWords().some(w => w.en.toLowerCase() === k);
+}
+
+function updateDictTabBadge() {
+  const el = document.getElementById("tab-dict-badge");
+  if (!el) return;
+  const words = allDictWords();
+  const pendingCnt = words.filter(w => !w.synced).length;
+  el.textContent = words.length ? ` (${words.length}${pendingCnt ? "·↑" + pendingCnt : ""})` : "";
+}
+
+async function sha256Hex12(str) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 12);
+}
+
+function ghHeaders(token) {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+}
+
+async function ensureSyncGist(cfg) {
+  if (cfg.gistId) return cfg.gistId;
+  const r = await fetch("https://api.github.com/gists?per_page=30", { headers: ghHeaders(cfg.token), cache: "no-store" });
+  if (!r.ok) throw new Error(`GitHub HTTP ${r.status}`);
+  const list = await r.json();
+  for (const g of list) {
+    if (g.files && g.files[GIST_MARKER]) {
+      cfg.gistId = g.id;
+      saveSyncCfg(cfg);
+      return cfg.gistId;
+    }
+  }
+  const cr = await fetch("https://api.github.com/gists", {
+    method: "POST",
+    headers: { ...ghHeaders(cfg.token), "Content-Type": "application/json" },
+    body: JSON.stringify({
+      description: "English Learning Bot Dictionary Sync (secret)",
+      public: false,
+      files: {
+        [GIST_MARKER]: { content: JSON.stringify({ schema: 1, app: BOT }) },
+        [GIST_QUEUE_FILE]: { content: JSON.stringify({ pending: [], deleted: [] }) },
+        [GIST_STATE_FILE]: { content: JSON.stringify({ acked: [], dicts: {} }) },
+      },
+    }),
+  });
+  if (!cr.ok) throw new Error(`Create gist HTTP ${cr.status}`);
+  const created = await cr.json();
+  cfg.gistId = created.id;
+  saveSyncCfg(cfg);
+  return cfg.gistId;
+}
+
+async function syncDictWithGit(silent = true) {
+  const cfg = getSyncCfg();
+  if (!cfg.token) return false;
+  if (state.syncBusy) return false;
+  state.syncBusy = true;
+  if (!silent) { state.syncMsg = "Синхронізую з GitHub…"; if (state.tab === "dict" && !state.view) renderCurrent(); }
+  try {
+    const gistId = await ensureSyncGist(cfg);
+    const r = await fetch(`https://api.github.com/gists/${gistId}`, { headers: ghHeaders(cfg.token), cache: "no-store" });
+    if (r.status === 404) {
+      cfg.gistId = "";
+      saveSyncCfg(cfg);
+      throw new Error("Gist не знайдено — спробуй ще раз");
+    }
+    if (!r.ok) throw new Error(`GitHub HTTP ${r.status}`);
+    const gist = await r.json();
+    const files = gist.files || {};
+
+    let botState = { acked: [], dicts: {}, hashes: {} };
+    try { botState = JSON.parse((files[GIST_STATE_FILE] && files[GIST_STATE_FILE].content) || "{}"); } catch {}
+    const acked = new Set(botState.acked || []);
+
+    let remoteQueue = { pending: [], deleted: [] };
+    try { remoteQueue = JSON.parse((files[GIST_QUEUE_FILE] && files[GIST_QUEUE_FILE].content) || "{}"); } catch {}
+
+    // Resolve numeric uid from @username hash if needed
+    let resolvedUid = cfg.uid;
+    if (!resolvedUid && cfg.user) {
+      const cleanU = cfg.user.trim().replace(/^@/, "").toLowerCase();
+      if (/^\d+$/.test(cleanU)) {
+        resolvedUid = cleanU;
+      } else if (botState.hashes && crypto && crypto.subtle) {
+        const h12 = await sha256Hex12(cleanU);
+        if (botState.hashes[h12]) resolvedUid = botState.hashes[h12];
+      }
+      if (resolvedUid) { cfg.uid = resolvedUid; saveSyncCfg(cfg); }
+    }
+
+    const local = getLocalDict();
+    const uKey = effectiveSyncUser();
+    // Keep only un-acked items from remote + local
+    const mergedPendingMap = new Map();
+    for (const it of [...(remoteQueue.pending || []), ...(local.pending || [])]) {
+      if (!it || !it.id || acked.has(it.id)) continue;
+      if (!it.user && uKey) it.user = uKey;
+      mergedPendingMap.set(it.id, it);
+    }
+    const mergedDeletedMap = new Map();
+    for (const it of [...(remoteQueue.deleted || []), ...(local.deleted || [])]) {
+      if (!it || !it.id || acked.has(it.id)) continue;
+      if (!it.user && uKey) it.user = uKey;
+      mergedDeletedMap.set(it.id, it);
+    }
+
+    const newPending = Array.from(mergedPendingMap.values());
+    const newDeleted = Array.from(mergedDeletedMap.values());
+    const newQueueStr = JSON.stringify({ pending: newPending, deleted: newDeleted });
+    const oldQueueStr = JSON.stringify({ pending: remoteQueue.pending || [], deleted: remoteQueue.deleted || [] });
+
+    if (newQueueStr !== oldQueueStr) {
+      const pr = await fetch(`https://api.github.com/gists/${gistId}`, {
+        method: "PATCH",
+        headers: { ...ghHeaders(cfg.token), "Content-Type": "application/json" },
+        body: JSON.stringify({ files: { [GIST_QUEUE_FILE]: { content: newQueueStr } } }),
+      });
+      if (!pr.ok) throw new Error(`Збереження в GitHub HTTP ${pr.status}`);
+    }
+
+    local.acked = Array.from(acked);
+    local.pending = (local.pending || []).filter(it => it && !acked.has(it.id));
+    local.deleted = (local.deleted || []).filter(it => it && !acked.has(it.id));
+    if (resolvedUid && botState.dicts && Array.isArray(botState.dicts[resolvedUid])) {
+      local.botWords = botState.dicts[resolvedUid];
+    }
+    saveLocalDict(local);
+    updateDictTabBadge();
+
+    const unsynced = allDictWords().filter(w => !w.synced).length;
+    state.syncMsg = unsynced
+      ? `✅ Збережено в GitHub Gist (${unsynced} очікує переносу в бот — бот забере за ~15–30 с)`
+      : `✅ Синхронізовано з ботом (${allDictWords().length} сл.)`;
+    return true;
+  } catch (e) {
+    state.syncMsg = `⚠️ ${e.message || e}`;
+    return false;
+  } finally {
+    state.syncBusy = false;
+    if (state.tab === "dict" && !state.view) renderCurrent();
+  }
+}
+
+function addWordToDict(en, ru) {
+  const cleanEn = String(en || "").trim();
+  const cleanRu = String(ru || "").trim();
+  if (!cleanEn || !cleanRu) return false;
+  const local = getLocalDict();
+  local.deleted = (local.deleted || []).filter(x => String(x.en || "").toLowerCase() !== cleanEn.toLowerCase());
+  if (!isWordInDict(cleanEn)) {
+    const id = Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
+    local.pending.unshift({ id, user: effectiveSyncUser(), en: cleanEn, ru: cleanRu, ts: Date.now() });
+  }
+  saveLocalDict(local);
+  updateDictTabBadge();
+  const cfg = getSyncCfg();
+  if (cfg.token && effectiveSyncUser()) syncDictWithGit(true);
+  return true;
+}
+
+function removeWordFromDict(en) {
+  const k = String(en || "").toLowerCase();
+  const local = getLocalDict();
+  const wasInBot = (local.botWords || []).some(p => String(p[0] || "").toLowerCase() === k);
+  local.pending = (local.pending || []).filter(x => String(x.en || "").toLowerCase() !== k);
+  local.botWords = (local.botWords || []).filter(p => String(p[0] || "").toLowerCase() !== k);
+  if (wasInBot) {
+    const id = "del_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6);
+    local.deleted = (local.deleted || []).filter(x => String(x.en || "").toLowerCase() !== k);
+    local.deleted.push({ id, user: effectiveSyncUser(), en });
+  }
+  saveLocalDict(local);
+  updateDictTabBadge();
+  const cfg = getSyncCfg();
+  if (cfg.token && effectiveSyncUser()) syncDictWithGit(true);
+}
+
 function initTheme() {
-  if (tg && tg.colorScheme) {
+  if (inTelegram && tg.colorScheme) {
     document.documentElement.dataset.theme = tg.colorScheme;
     return;
   }
@@ -94,11 +358,6 @@ async function translateWord(key) {
   }
 }
 
-function addDictLink(key) {
-  const url = `https://t.me/${BOT}?start=a_${key}`;
-  if (tg) { tg.openTelegramLink(url); tg.close(); } else window.open(url, "_blank");
-}
-
 function hideSheet() {
   sheetEl.style.display = "none";
   if (state.activeWordEl) state.activeWordEl.classList.remove("on");
@@ -106,18 +365,41 @@ function hideSheet() {
 }
 
 async function showWordCard(key, target, closable) {
-  target.innerHTML = `<div class="en">${esc(key)}</div><div class="ru muted">перевожу…</div>`;
+  target.innerHTML = `<div class="en">${esc(key)}</div><div class="ru muted">перекладаю…</div>`;
   const [en, ru] = await translateWord(key);
-  target.innerHTML = `
-    <div class="en">${esc(en)}</div>
-    <div class="ru">${ru ? esc(ru) : '<span class="muted">переклад зараз недоступний</span>'}</div>
-    <div class="task-actions">
-      ${ru && /^[a-z]{1,40}$/.test(key) ? '<button class="btn sm" id="w-add">➕ У словничок бота</button>' : ""}
-      <button class="btn sm secondary" id="w-close">${closable ? "Сховати" : "Закрити"}</button>
-    </div>`;
-  const addBtn = target.querySelector("#w-add");
-  if (addBtn) addBtn.onclick = () => addDictLink(key);
-  target.querySelector("#w-close").onclick = () => (closable ? hideSheet() : (tg ? tg.close() : null));
+  const renderCard = () => {
+    const saved = isWordInDict(en);
+    const cfg = getSyncCfg();
+    const note = saved
+      ? (cfg.token && effectiveSyncUser() ? "Збережено · автоматично переноситься в бота" : "Збережено в «📒 Словничок» на сайті")
+      : "";
+    target.innerHTML = `
+      <div class="en">${esc(en)}</div>
+      <div class="ru">${ru ? esc(ru) : '<span class="muted">переклад зараз недоступний</span>'}</div>
+      ${note ? `<div class="muted small" style="margin-top:4px;">${note}</div>` : ""}
+      <div class="task-actions">
+        ${ru ? (saved
+          ? `<button class="btn sm ok" id="w-open-dict">✅ У словничку (${allDictWords().length})</button>
+             <button class="btn sm secondary" id="w-del">🗑 Прибрати</button>`
+          : `<button class="btn sm" id="w-add">➕ У словничок</button>`) : ""}
+        <button class="btn sm secondary" id="w-close">${closable ? "Сховати" : "Закрити"}</button>
+      </div>`;
+    const addBtn = target.querySelector("#w-add");
+    if (addBtn) addBtn.onclick = () => { addWordToDict(en, ru); renderCard(); };
+    const delBtn = target.querySelector("#w-del");
+    if (delBtn) delBtn.onclick = () => { removeWordFromDict(en); renderCard(); };
+    const openDictBtn = target.querySelector("#w-open-dict");
+    if (openDictBtn) openDictBtn.onclick = () => {
+      if (closable) hideSheet();
+      stopTimer();
+      state.view = null;
+      state.tab = "dict";
+      if (!closable) startFullApp();
+      else renderCurrent();
+    };
+    target.querySelector("#w-close").onclick = () => (closable ? hideSheet() : (inTelegram ? tg.close() : null));
+  };
+  renderCard();
 }
 
 function linkEnglishWords(root) {
@@ -218,8 +500,12 @@ function stopTimer() {
 }
 
 function renderShell(contentHtml) {
+  const words = allDictWords();
+  const pendingCnt = words.filter(w => !w.synced).length;
+  const dictBadge = words.length ? ` (${words.length}${pendingCnt ? "·↑" + pendingCnt : ""})` : "";
   const tabs = [
     ["nmt", "🇺🇦 НМТ 2027"],
+    ["dict", `📒 Словничок<span id="tab-dict-badge">${dictBadge}</span>`],
     ["vocab", "📚 Лексика НМТ"],
     ["grammar", "🧩 Граматика"],
     ["verbs", "⚡️ Дієслова"],
@@ -971,6 +1257,227 @@ async function renderWordsTab() {
   });
 }
 
+/* ==================== MY DICTIONARY & SYNC TAB ==================== */
+
+function makeShareSyncUrl() {
+  const cfg = getSyncCfg();
+  const payload = { t: cfg.token, g: cfg.gistId, u: cfg.user, uid: cfg.uid };
+  const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(payload))))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `${location.origin}${location.pathname}#sync=${b64}`;
+}
+
+function buildDictAddCommand(words) {
+  return "/dict_add " + words.map(w => `${w.en} - ${w.ru}`).join("; ");
+}
+
+function startDictQuiz(words) {
+  if (words.length < 4) return;
+  const picks = words.map((_, i) => i).sort(() => Math.random() - 0.5).slice(0, 4);
+  const target = picks[0];
+  const shuffled = [...picks].sort(() => Math.random() - 0.5);
+  state.dictQuiz = {
+    prompt: words[target].en,
+    options: shuffled.map(i => words[i].ru),
+    correctIdx: shuffled.indexOf(target),
+    picked: null,
+  };
+}
+
+function renderDictTab() {
+  const cfg = getSyncCfg();
+  const words = allDictWords();
+  const pendingWords = words.filter(w => !w.synced);
+  const connected = !!(cfg.token && effectiveSyncUser());
+
+  if (state.dictQuiz) {
+    const q = state.dictQuiz;
+    renderShell(`
+      <div class="card">
+        <button class="btn sm secondary" id="dq-back">← До словничка</button>
+        <h2 style="margin-top:10px;">🧠 Тренування свого словничка</h2>
+        <div class="en" style="margin:10px 0;">${esc(q.prompt)}</div>
+        <div class="opts-list">
+          ${q.options.map((opt, idx) => {
+            let cls = "";
+            if (q.picked !== null) {
+              if (idx === q.correctIdx) cls = "correct";
+              else if (idx === q.picked) cls = "wrong";
+            }
+            return `<button class="opt-item ${cls}" data-dq="${idx}" ${q.picked !== null ? "disabled" : ""}>${esc(opt)}</button>`;
+          }).join("")}
+        </div>
+        ${q.picked !== null ? `<div class="task-actions"><button class="btn sm" id="dq-next">➡️ Наступне слово</button></div>` : ""}
+      </div>`);
+    document.getElementById("dq-back").onclick = () => { state.dictQuiz = null; renderCurrent(); };
+    document.querySelectorAll("[data-dq]").forEach(b => {
+      b.onclick = () => { q.picked = Number(b.dataset.dq); renderCurrent(); };
+    });
+    const next = document.getElementById("dq-next");
+    if (next) next.onclick = () => { startDictQuiz(words); renderCurrent(); };
+    return;
+  }
+
+  const showSetup = !connected || state.showSyncSetup;
+  const setupHtml = showSetup ? `
+    <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
+      <div class="small"><strong>Як увімкнути автоперенос у бот через GitHub Gist (1 раз на браузер):</strong></div>
+      <div class="muted small" style="margin:4px 0 8px;">
+        1) Натисни кнопку нижче та згенеруй токен (права лише на <code>gist</code>).<br>
+        2) Вкажи свій Telegram <code>@username</code> або ID та встав токен — після цього слова самі переноситимуться в бот без кнопок «Відкрити бот».
+      </div>
+      <div class="task-actions" style="margin-top:6px;">
+        <a class="btn sm secondary" href="https://github.com/settings/tokens/new?description=EnglishBot+Dict+Sync&scopes=gist" target="_blank" rel="noopener">
+          🔑 Створити Git-токен (тільки gist)
+        </a>
+      </div>
+      <div style="margin-top:8px;">
+        <label class="small muted">Твій Telegram @username або ID:</label>
+        <input class="field" id="sync-user" placeholder="наприклад: ProstoSavok або 362591638" value="${esc(cfg.user || cfg.uid || "")}">
+      </div>
+      <div style="margin-top:8px;">
+        <label class="small muted">GitHub Token (scope: gist):</label>
+        <input class="field" id="sync-token" type="password" placeholder="ghp_..." value="${esc(cfg.token || "")}">
+      </div>
+      <div class="task-actions">
+        <button class="btn sm" id="sync-save">✅ Зберегти й синхронізувати</button>
+        ${connected ? `<button class="btn sm secondary" id="sync-disconnect">Відключити</button>` : ""}
+      </div>
+    </div>` : "";
+
+  const syncCard = `
+    <div class="card sync-banner ${connected ? "ok" : ""}">
+      <div class="subbar-top">
+        <div>
+          <strong>${connected ? "🟢 Гіт-синхронізація увімкнена" : "🟡 Словничок зберігається тут на сайті"}</strong>
+          <div class="muted small">
+            ${connected
+              ? `Акаунт: <b>${esc(cfg.user || cfg.uid)}</b> · слова автоматично переносяться в бота`
+              : "Натискай будь-які слова у текстах — вони одразу падають сюди, без переходу в Telegram."}
+          </div>
+        </div>
+        ${connected ? `<span class="badge ok">GitHub Gist</span>` : `<span class="badge warn">Локально</span>`}
+      </div>
+      ${state.syncMsg ? `<div class="small" style="margin-top:8px;">${esc(state.syncMsg)}</div>` : ""}
+      <div class="task-actions">
+        ${connected ? `
+          <button class="btn sm" id="sync-now" ${state.syncBusy ? "disabled" : ""}>🔄 Синхронізувати зараз</button>
+          <button class="btn sm secondary" id="sync-share">🔗 Посилання для телефону</button>
+          <button class="btn sm ghost" id="sync-toggle">${state.showSyncSetup ? "Сховати налаштування" : "⚙️ Налаштування"}</button>
+        ` : ""}
+        ${pendingWords.length ? `<button class="btn sm secondary" id="dict-copy-cmd">📋 Скопіювати ${pendingWords.length} сл. для /dict_add</button>` : ""}
+      </div>
+      ${setupHtml}
+    </div>`;
+
+  const filterList = q => words.filter(w => !q || w.en.toLowerCase().includes(q) || w.ru.toLowerCase().includes(q));
+  const renderRows = list => {
+    if (!list.length) {
+      return `<div class="card muted">Словничок поки порожній. Відкрий будь-який варіант НМТ і натисни на незнайоме англійське слово в тексті → «➕ У словничок».</div>`;
+    }
+    return `<div style="display:flex;flex-direction:column;gap:8px;">
+      ${list.map(w => `
+        <div class="dict-row">
+          <div class="dict-meta">
+            <div><strong class="vocab-en">${esc(w.en)}</strong> ${w.synced ? '<span class="badge osvita">у боті</span>' : '<span class="badge warn">очікує</span>'}</div>
+            <div class="vocab-ua">${esc(w.ru)}</div>
+          </div>
+          <div class="dict-actions">
+            <button class="btn sm secondary" data-del-word="${esc(w.en)}" title="Видалити слово">🗑</button>
+          </div>
+        </div>`).join("")}
+    </div>`;
+  };
+
+  renderShell(`
+    <div class="card">
+      <div class="subbar-top">
+        <div>
+          <h1>📒 Мій словничок (${words.length})</h1>
+          <div class="muted small">${pendingWords.length ? `Нових для переносу в бот: ${pendingWords.length}` : "Усі слова синхронізовано"}</div>
+        </div>
+        ${words.length >= 4 ? `<button class="btn sm" id="dq-start">🧠 Тренувати слова</button>` : ""}
+      </div>
+    </div>
+    ${syncCard}
+    <input class="search-input" id="dict-search" placeholder="Пошук у моєму словничку..." value="${esc(state.search)}">
+    <div id="dict-list">${renderRows(filterList(state.search.trim().toLowerCase()))}</div>`);
+
+  const bindDel = root => root.querySelectorAll("[data-del-word]").forEach(b => {
+    b.onclick = () => { removeWordFromDict(b.dataset.delWord); renderCurrent(); };
+  });
+  const listEl = document.getElementById("dict-list");
+  bindDel(listEl);
+
+  const sEl = document.getElementById("dict-search");
+  sEl.oninput = () => {
+    state.search = sEl.value;
+    listEl.innerHTML = renderRows(filterList(state.search.trim().toLowerCase()));
+    bindDel(listEl);
+  };
+
+  const dqStart = document.getElementById("dq-start");
+  if (dqStart) dqStart.onclick = () => { startDictQuiz(words); renderCurrent(); };
+
+  const copyBtn = document.getElementById("dict-copy-cmd");
+  if (copyBtn) copyBtn.onclick = async () => {
+    const cmd = buildDictAddCommand(pendingWords);
+    try {
+      await navigator.clipboard.writeText(cmd);
+      state.syncMsg = `📋 Скопійовано команду для бота (${pendingWords.length} сл.) — встав у чат з ботом 1 повідомленням!`;
+    } catch {
+      state.syncMsg = cmd;
+    }
+    renderCurrent();
+  };
+
+  const syncNow = document.getElementById("sync-now");
+  if (syncNow) syncNow.onclick = () => syncDictWithGit(false);
+
+  const syncToggle = document.getElementById("sync-toggle");
+  if (syncToggle) syncToggle.onclick = () => { state.showSyncSetup = !state.showSyncSetup; renderCurrent(); };
+
+  const syncShare = document.getElementById("sync-share");
+  if (syncShare) syncShare.onclick = async () => {
+    const url = makeShareSyncUrl();
+    try {
+      await navigator.clipboard.writeText(url);
+      state.syncMsg = "🔗 Посилання скопійовано! Відкрий його 1 раз на телефоні або в іншому браузері — синхронізація увімкнеться автоматично.";
+    } catch {
+      state.syncMsg = url;
+    }
+    renderCurrent();
+  };
+
+  const syncSave = document.getElementById("sync-save");
+  if (syncSave) syncSave.onclick = async () => {
+    const uVal = (document.getElementById("sync-user").value || "").trim().replace(/^@/, "");
+    const tVal = (document.getElementById("sync-token").value || "").trim();
+    if (!uVal || !tVal) {
+      state.syncMsg = "⚠️ Вкажи свій Telegram @username (або ID) і GitHub Gist токен.";
+      renderCurrent();
+      return;
+    }
+    const nextCfg = {
+      user: uVal,
+      uid: /^\d+$/.test(uVal) ? uVal : "",
+      token: tVal,
+      gistId: "",
+    };
+    saveSyncCfg(nextCfg);
+    state.showSyncSetup = false;
+    await syncDictWithGit(false);
+  };
+
+  const syncDisc = document.getElementById("sync-disconnect");
+  if (syncDisc) syncDisc.onclick = () => {
+    saveSyncCfg({ user: cfg.user, uid: cfg.uid, token: "", gistId: "" });
+    state.showSyncSetup = false;
+    state.syncMsg = "Синхронізацію вимкнено (локальні слова збережено).";
+    renderCurrent();
+  };
+}
+
 /* ==================== ROUTER ==================== */
 
 async function renderCurrent() {
@@ -983,6 +1490,7 @@ async function renderCurrent() {
     return;
   }
   if (state.tab === "nmt") return renderNmtHub();
+  if (state.tab === "dict") return renderDictTab();
   if (state.tab === "vocab") return renderVocabTab();
   if (state.tab === "grammar") return renderGrammarTab();
   if (state.tab === "verbs") return renderVerbsTab();
@@ -991,7 +1499,6 @@ async function renderCurrent() {
 
 async function startFullApp() {
   await ensureNmt();
-  // Check startapp / hash deep-links
   const hashMatch = location.hash.match(/^#\/v\/(osvita|bot)\/(\d+)(?:\/(study|test))?/);
   if (hashMatch) {
     openVariant(hashMatch[1], Number(hashMatch[2]), hashMatch[3] || "study");
@@ -1003,7 +1510,7 @@ async function startFullApp() {
     const num = Number(startParam.slice(5));
     if (num >= 1 && num <= 10) { openVariant("osvita", num, "study"); return; }
   }
-  if (startParam === "grammar" || startParam === "vocab" || startParam === "verbs" || startParam === "words") {
+  if (["dict", "grammar", "vocab", "verbs", "words"].includes(startParam)) {
     state.tab = startParam;
   }
   renderCurrent();
@@ -1011,6 +1518,8 @@ async function startFullApp() {
 
 (async () => {
   initTheme();
+  bootstrapSyncIdentity();
+  if (getSyncCfg().token && effectiveSyncUser()) syncDictWithGit(true);
   try { state.data = await fetchJson("data.json"); } catch {}
   if (startParam.startsWith("w_")) return renderLegacyWord(startParam.slice(2));
   if (startParam.startsWith("t_")) return renderLegacyReader(startParam.slice(2));
